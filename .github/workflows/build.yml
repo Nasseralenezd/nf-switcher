@@ -1,0 +1,149 @@
+# Every push: on a Windows machine, runs the tests, builds the setup with tools/build-setup.ps1 (with rc.exe, so the
+# icon and the manifest are in: without the manifest NF Switcher doesn't start), installs it the way "Update now" does
+# (setup --update), runs the app's smoke test as an ordinary user (it refuses to run as admin), renders the flyout's
+# screens, and uninstalls. The pictures and reports are the run's "check" artifact.
+#
+# A version tag (v1.2.3, matching Cargo.toml) also publishes the release with the setup attached, so NF Switcher's
+# update check offers it. Its notes are .github/release-notes/<version>.md plus the setup's SHA-256. Anything failing
+# before that publishes nothing.
+name: Build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        shell: bash
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$v" ]; then echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $v"; exit 1; fi
+            if [ ! -f ".github/release-notes/$v.md" ]; then echo "::error::no release notes: .github/release-notes/$v.md"; exit 1; fi
+          fi
+
+      - name: Find rc.exe
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' | Sort-Object FullName | Select-Object -Last 1
+          if (-not $rc) { throw 'rc.exe not found: the setup would have no manifest' }
+          "NFSW_RC=$($rc.FullName)" >> $env:GITHUB_ENV
+          "CHECK=$env:RUNNER_TEMP\check" >> $env:GITHUB_ENV
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fetch
+          cargo test 2>&1 | tee test.log
+
+      - name: Say which tests failed
+        if: failure()
+        shell: bash
+        run: grep -E "panicked at|^test .* FAILED|^---- " -A4 test.log | head -60 | sed 's/^/::error::/' || true
+
+      - name: Build the setup
+        shell: pwsh
+        run: powershell -NoProfile -File tools/build-setup.ps1
+
+      - name: Install it as "Update now" does
+        shell: pwsh
+        run: |
+          $setup = "dist\NF-Switcher-Setup-$env:VERSION.exe"
+          $p = Start-Process $setup -ArgumentList '--update' -PassThru
+          if (-not $p.WaitForExit(180000)) { Stop-Process $p -Force; throw 'the setup did not finish in 3 minutes' }
+          $exe = 'C:\Program Files\NF Switcher\nf-switcher.exe'
+          if (-not (Test-Path $exe)) { throw "not installed: $exe" }
+          $v = (Get-Item $exe).VersionInfo.ProductVersion
+          if ($v -ne $env:VERSION) { throw "installed $v, expected $env:VERSION" }
+          $app = $null
+          foreach ($i in 1..20) {
+            $app = Get-Process nf-switcher -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+            if ($app) { break }
+            Start-Sleep 1
+          }
+          if (-not $app) { throw 'the setup did not start NF Switcher' }
+          "::notice title=Installed::NF Switcher $v in $(Split-Path $exe), running (pid $($app.Id))"
+          "INSTALLED=$exe" >> $env:GITHUB_ENV
+
+      - name: Smoke test as an ordinary user
+        shell: pwsh
+        run: |
+          $name = 'nfsmoke'
+          $plain = 'Nf!' + [guid]::NewGuid().ToString('N').Substring(0, 9) + 'a9'
+          net user $name $plain /add | Out-Null
+          if ($LASTEXITCODE) { throw 'could not make a test user' }
+          $cred = [pscredential]::new("$env:COMPUTERNAME\$name", (ConvertTo-SecureString $plain -AsPlainText -Force))
+          $work = 'C:\Users\Public\nf-smoke'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          $out = "$work\smoke.txt"; $err = "$work\smoke-err.txt"
+          $p = Start-Process $env:INSTALLED -ArgumentList '--smoke' -Credential $cred -LoadUserProfile -WorkingDirectory $work `
+            -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+          if (-not $p.WaitForExit(120000)) { Stop-Process $p -Force; throw 'the smoke test did not finish in 2 minutes' }
+          New-Item -ItemType Directory -Force $env:CHECK | Out-Null
+          Copy-Item $out "$env:CHECK\smoke.txt"
+          $line = Get-Content $out | Where-Object { $_ -like 'SMOKE *' } | Select-Object -First 1
+          if (-not $line) { throw "no SMOKE line. Output: $(Get-Content $out -Raw) Errors: $(Get-Content $err -Raw)" }
+          "::notice title=Smoke test::$line"
+          $j = $line.Substring(6) | ConvertFrom-Json
+          if ($j.shots -and (Test-Path $j.shots)) { Copy-Item $j.shots "$env:CHECK\smoke-shots" -Recurse }
+          if (-not $j.ok) { throw "the smoke test failed: $line" }
+          if ($j.admin) { throw 'the smoke test ran as admin' }
+
+      - name: Render the screens and click through the flyout
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $p = Start-Process $env:INSTALLED -ArgumentList '--shots', "$env:CHECK\shots" -RedirectStandardOutput "$env:CHECK\shots.txt" -PassThru
+          if (-not $p.WaitForExit(120000)) { Stop-Process $p -Force; throw '--shots did not finish' }
+          $n = (Get-ChildItem "$env:CHECK\shots\*.png").Count
+          "::notice title=Screens::$n pictures of the flyout's sample states"
+          $p = Start-Process $env:INSTALLED -ArgumentList '--uitest', "$env:CHECK\uitest" -PassThru
+          if (-not $p.WaitForExit(90000)) { Stop-Process $p -Force; throw '--uitest did not finish' }
+          $r = Get-Content "$env:CHECK\uitest\report.json" -Raw | ConvertFrom-Json
+          "::notice title=Flyout clicked through::$(($r | ForEach-Object { $_.step }) -join ' > ')"
+
+      - name: Uninstall
+        shell: pwsh
+        run: |
+          $u = 'C:\Program Files\NF Switcher\uninstall.exe'
+          $p = Start-Process $u -ArgumentList '--uninstall', '--quiet', '--remove-settings', '1' -PassThru
+          if (-not $p.WaitForExit(120000)) { Stop-Process $p -Force; throw 'the uninstall did not finish in 2 minutes' }
+          foreach ($i in 1..30) {
+            $left = (Test-Path $env:INSTALLED) -or (Get-Process nf-switcher -ErrorAction SilentlyContinue)
+            if (-not $left) { break }
+            Start-Sleep 1
+          }
+          if (Test-Path $env:INSTALLED) { throw 'nf-switcher.exe is still there' }
+          if (Get-Process nf-switcher -ErrorAction SilentlyContinue) { throw 'NF Switcher is still running' }
+          "::notice title=Uninstalled::nothing left in Program Files, nothing running"
+
+      - name: Keep the pictures and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: check
+          path: ${{ env.CHECK }}
+          if-no-files-found: ignore
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          f="dist/NF-Switcher-Setup-$VERSION.exe"
+          hash=$(sha256sum "$f" | cut -d' ' -f1 | tr a-f A-F)
+          { cat ".github/release-notes/$VERSION.md"; printf '\nSHA-256 of `NF-Switcher-Setup-%s.exe`:\n```\n%s\n```\n' "$VERSION" "$hash"; } > notes.md
+          gh release create "$GITHUB_REF_NAME" "$f" --verify-tag --title "NF Switcher $VERSION" --notes-file notes.md
