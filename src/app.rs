@@ -65,6 +65,8 @@ pub struct Switching {
     pub guid: String,
     pub enable: bool,
     pub name: String,
+    /// Which tile it was clicked on (the Wi-Fi one or the Ethernet one).
+    pub wifi: bool,
     /// Windows is done; the adapter just hasn't shown it yet (an enabled one takes a moment to reappear).
     pub done: bool,
 }
@@ -197,9 +199,26 @@ impl App {
             && self.target().is_some_and(|t| t.kind == Kind::Wifi && !t.up() && !t.disabled())
     }
 
-    /// The adapter a tile stands for: the Ethernet one, or the one pinned apps use (the "Wi-Fi" tile).
+    /// The adapter a tile stands for: the Ethernet one, or the one pinned apps use (the "Wi-Fi" tile). While one
+    /// switches, its tile keeps showing it.
     pub fn tile_adapter(&self, wifi: bool) -> Option<&Iface> {
+        if let Some(s) = self.switching.as_ref().filter(|s| s.wifi == wifi) {
+            if let Some(i) = self.ifaces.iter().find(|i| i.guid.eq_ignore_ascii_case(&s.guid)) {
+                return Some(i);
+            }
+        }
         if wifi { self.target() } else { net::pick_ethernet(&self.ifaces) }
+    }
+
+    /// A tile whose adapter is switching but isn't in the list right now (an enabled one takes a moment to come
+    /// back): it keeps saying so, not "No adapter".
+    fn switching_tile(&self, wifi: bool) -> Option<Tile> {
+        let s = self.switching.as_ref().filter(|s| s.wifi == wifi)?;
+        if self.ifaces.iter().any(|i| i.guid.eq_ignore_ascii_case(&s.guid)) {
+            return None;
+        }
+        let sub = if s.enable { "Enabling…" } else { "Disabling…" };
+        Some(Tile { title: s.name.clone(), sub: sub.into(), off: true, power: Some(s.enable), busy: true, ..Default::default() })
     }
 
     /// A click on a tile (or "Enable Wi-Fi"): turns its adapter off, or back on when it's disabled. Returns what to
@@ -210,7 +229,7 @@ impl App {
         }
         let a = self.tile_adapter(wifi)?;
         let name = if a.kind == Kind::Wifi { "Wi-Fi".to_string() } else { a.alias.clone() };
-        let s = Switching { guid: a.guid.clone(), enable: a.disabled(), name, done: false };
+        let s = Switching { guid: a.guid.clone(), enable: a.disabled(), name, wifi, done: false };
         log(&format!("{} {} ({})", if s.enable { "enabling" } else { "disabling" }, s.name, s.guid));
         self.switch_note = None;
         self.switching = Some(s.clone());
@@ -702,16 +721,18 @@ impl App {
         m.status = self.status_text();
         m.footer = if self.admin { "Admin".into() } else { "Not admin".into() };
         m.banner = self.banner();
-        m.eth = match net::pick_ethernet(&self.ifaces) {
-            Some(e) => {
+        m.eth = match (self.switching_tile(false), self.tile_adapter(false)) {
+            (Some(busy), _) => busy,
+            (None, Some(e)) => {
                 let title = if e.default_route { "Ethernet · default".into() } else { "Ethernet".into() };
                 self.tile(e, title, false)
             }
-            None => Tile { title: "Ethernet".into(), sub: "No adapter".into(), off: true, ..Default::default() },
+            (None, None) => Tile { title: "Ethernet".into(), sub: "No adapter".into(), off: true, ..Default::default() },
         };
         let any_pinned = !self.cfg.pinned().is_empty();
-        m.wifi = match self.target() {
-            Some(t) => {
+        m.wifi = match (self.switching_tile(true), self.tile_adapter(true)) {
+            (Some(busy), _) => busy,
+            (None, Some(t)) => {
                 let title = match (&t.ssid, t.kind) {
                     (Some(s), Kind::Wifi) => format!("Wi-Fi · {s}"),
                     (None, Kind::Wifi) => "Wi-Fi".into(),
@@ -719,7 +740,7 @@ impl App {
                 };
                 self.tile(t, title, t.up() && any_pinned && self.error.is_none())
             }
-            None => Tile { title: "Wi-Fi".into(), sub: "No adapter".into(), off: true, ..Default::default() },
+            (None, None) => Tile { title: "Wi-Fi".into(), sub: "No adapter".into(), off: true, ..Default::default() },
         };
         let rules: Vec<(String, String, bool)> =
             self.cfg.apps.iter().map(|a| (a.name.clone(), a.path.clone(), a.route == Route::Wifi)).collect();
@@ -961,8 +982,11 @@ mod tests {
         a.fill(&mut m);
         assert_eq!(m.status, "Not supported");
         let b = m.banner.unwrap();
-        assert!(b.text.starts_with("NF Switcher needs Windows 11 24H2 or later.") && b.text.contains("free"));
-        assert_eq!(b.button.as_deref(), Some("Open Windows Update"));
+        assert!(b.text.starts_with("NF Switcher needs Windows 11 24H2 or later."));
+        // About this PC's own Windows: Windows Update is the way out, except on Server and LTSC (a build machine).
+        let updatable = engine::this_windows().is_none_or(|w| w.updatable);
+        assert_eq!(b.text.contains("free"), updatable, "{}", b.text);
+        assert_eq!(b.button.as_deref(), updatable.then_some("Open Windows Update"));
         assert_eq!(m.apps[0].status, "Needs Windows 11 24H2 or later");
 
         let win = |name: &str, windows10, updatable| engine::ThisWindows { name: name.into(), windows10, updatable };
@@ -1118,7 +1142,7 @@ mod tests {
         a.ifaces.remove(0);
         a.settle();
         a.fill(&mut m);
-        assert_eq!((m.eth.sub.as_str(), m.eth.busy), ("Enabling…", true));
+        assert_eq!((m.eth.title.as_str(), m.eth.sub.as_str(), m.eth.power, m.eth.busy), ("Ethernet", "Enabling…", Some(true), true));
         a.ifaces.insert(0, iface(Kind::Ethernet, "{E}", 1, false, false, false));
         a.settle();
         a.fill(&mut m);
