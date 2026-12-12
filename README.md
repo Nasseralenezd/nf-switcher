@@ -28,11 +28,13 @@ the wired connection to themselves.
 ## Features
 
 - **One switch per app.** Wi-Fi or Windows' default route (Ethernet). Add any running program, or pick an `.exe`.
+- **Ethernet and Wi-Fi on and off in one click.** Click a tile at the top to disable or enable that adapter, like the
+  Disable and Enable buttons in Settings › Network adapters, without opening Settings.
 - **Works right away.** New connections move the moment you flip the switch, even while the app is running.
   Apps you start later are covered too.
 - **Remembers your choices.** Starts with Windows in the tray and applies them again, without a UAC prompt.
 - **Nothing permanent.** Uses Windows' own connection rules. Quit, **Revert all** or even a crash puts Windows back
-  the way it was.
+  the way it was. (An adapter you turn off with its tile stays off until you turn it back on, as in Settings.)
 - **Ready for Wi-Fi drops.** Pinned apps fall back to Ethernet, or wait until Wi-Fi is back: your choice. It can
   reconnect Wi-Fi when Windows drops it.
 - **Keeps your home network in reach.** Your router's page, a NAS or a printer on the Ethernet side still work from
@@ -111,6 +113,10 @@ Good to know:
   Your list stays, so switching an app back on is one click.
 - **Quit** (right-click the tray icon) does the same for Windows but keeps your choices for next time.
 - Click the **×** at the start of an app's row (or right-click the app) to remove it from the list.
+- Click the **Ethernet** or **Wi-Fi** tile to disable or enable that adapter; the switch in its corner shows which.
+  It takes a few seconds, and it stays that way after you quit or restart, until you click it again (or use
+  Settings › Network adapters). With apps pinned and Wi-Fi disabled, the message at the top has an **Enable Wi-Fi**
+  button.
 
 ## Settings
 
@@ -162,13 +168,16 @@ still opens, read-only, with a **Restart as admin** button.
 | Switching "Route Policies" on and off | Showing programs and their connections |
 | Saving your settings | The flyout and the tray icon |
 | Move its open connections now | |
+| Turning Ethernet or Wi-Fi on and off (the tiles) | |
 
 </details>
 
 <details>
 <summary><b>Does it change my network settings?</b></summary>
 
-Not for good. Routes, metrics, adapters and DNS settings are never touched. NF Switcher's rules live in a temporary
+Not for good. Routes, metrics and DNS settings are never touched, and adapters only when you click the Ethernet or
+Wi-Fi tile: that disables or enables the adapter as Settings › Network adapters does, and it stays that way until you
+change it again. NF Switcher's rules live in a temporary
 Windows Filtering Platform session, which Windows deletes when NF Switcher exits, even if it crashes. "Route
 Policies" is switched on only while an app is pinned and only until the next restart, and it's switched back off when
 you quit (if it was off before).

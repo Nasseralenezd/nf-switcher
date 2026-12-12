@@ -53,6 +53,9 @@ pub enum Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
+    /// The Ethernet and Wi-Fi tiles: turn their adapter off or on.
+    EthTile,
+    WifiTile,
     Toggle(usize),
     AppRow(usize),
     /// The × at the start of an app's row: takes it off the list.
@@ -100,6 +103,10 @@ pub struct Tile {
     pub on: bool,
     /// Grey glyph and text: not connected.
     pub off: bool,
+    /// The adapter's on/off switch (enabled or not); None when there's no adapter to switch.
+    pub power: Option<bool>,
+    /// It's being turned on or off right now (`power` shows which way).
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -282,20 +289,46 @@ impl Ctx<'_> {
         }
     }
 
-    fn tile(&self, r: Rect, g: u16, t: &Tile) {
+    /// A connection tile. With an adapter to switch, the whole tile is a button that turns it off or on, and the
+    /// switch in its corner shows which (on: enabled).
+    fn tile(&mut self, r: Rect, g: u16, t: &Tile, h: Hit) {
+        let th = *self.th;
+        let clickable = t.power.is_some() && !t.busy;
+        if clickable {
+            self.hit(r, h);
+        }
         let Some(p) = self.p else { return };
-        let th = self.th;
+        let (hot, down) = (clickable && self.hovered(h), clickable && self.pressed(h));
         let (fg, sub) = if t.on {
-            p.fill(r, 6.0, th.accent);
+            p.fill(r, 6.0, if hot && !down { th.accent_hover } else { th.accent });
             (th.on_accent, th.on_accent)
         } else {
             p.fill(r, 6.0, th.tile);
+            if down {
+                p.fill(r, 6.0, th.press);
+            } else if hot {
+                p.fill(r, 6.0, th.hover);
+            }
             p.stroke(r, 6.0, th.tile_line, 1.0);
             if t.off { (th.text3, th.text3) } else { (th.text, th.text2) }
         };
         p.glyph(g, Rect::new(r.x + 12.0, r.y + 10.0, 20.0, 20.0), 17.0, fg);
-        p.text(&t.title, Rect::new(r.x + 12.0, r.y + 36.0, r.w - 24.0, 20.0), Font::BodyStrong, fg, Align::Left);
-        p.text(&t.sub, Rect::new(r.x + 12.0, r.y + 55.0, r.w - 24.0, 18.0), Font::Mono, sub, Align::Left);
+        let text_w = r.w - 24.0;
+        p.text(&t.title, Rect::new(r.x + 12.0, r.y + 36.0, text_w, 20.0), Font::BodyStrong, fg, Align::Left);
+        p.text(&t.sub, Rect::new(r.x + 12.0, r.y + 55.0, text_w, 18.0), Font::Mono, sub, Align::Left);
+        if let Some(on) = t.power {
+            // The same switch as an app's, inverted on the accent fill so it still shows.
+            let s = Rect::new(r.right() - 12.0 - 40.0, r.y + 10.0, 40.0, 20.0);
+            let cy = s.y + s.h / 2.0;
+            if on {
+                let (track, knob) = if t.on { (th.on_accent, th.accent) } else { (th.accent, th.on_accent) };
+                p.fill(s, s.h / 2.0, track);
+                p.circle(s.right() - 10.0, cy, if hot { 7.0 } else { 6.0 }, knob);
+            } else {
+                p.stroke(s, s.h / 2.0, sub, 1.0);
+                p.circle(s.x + 10.0, cy, if hot { 6.0 } else { 5.0 }, sub);
+            }
+        }
     }
 
     fn banner(&mut self, y: f32, b: &Banner) -> f32 {
@@ -502,8 +535,8 @@ fn main_page(c: &mut Ctx, max_h: f32) -> Frame {
     c.header(0.0, "NF Switcher", &m.status, false);
     let mut y = HEADER;
     let tw = (WIDTH - 2.0 * PAD - 8.0) / 2.0;
-    c.tile(Rect::new(PAD, y + 4.0, tw, 78.0), glyph::ETHERNET, &m.eth);
-    c.tile(Rect::new(PAD + tw + 8.0, y + 4.0, tw, 78.0), glyph::WIFI, &m.wifi);
+    c.tile(Rect::new(PAD, y + 4.0, tw, 78.0), glyph::ETHERNET, &m.eth, Hit::EthTile);
+    c.tile(Rect::new(PAD + tw + 8.0, y + 4.0, tw, 78.0), glyph::WIFI, &m.wifi, Hit::WifiTile);
     y += TILES;
     if let Some(b) = &m.banner {
         y += c.banner(y, b);
@@ -850,5 +883,20 @@ mod tests {
         // The rest of the row still switches the app; the switch itself too.
         assert_eq!(f.hit(200.0, y), Some(Hit::AppRow(0)));
         assert_eq!(f.hit(WIDTH - PAD - 20.0, y), Some(Hit::Toggle(0)));
+    }
+
+    #[test]
+    fn a_tile_with_an_adapter_turns_it_on_and_off() {
+        let fonts = Fonts::new().unwrap();
+        let mut m = super::super::sample::adapter_off();
+        let tiles = |m: &Model| {
+            let f = render(None, &Theme::dark(false), m, &fonts, &NoIcons, 640.0);
+            (f.hit(PAD + 40.0, HEADER + 40.0), f.hit(WIDTH - PAD - 40.0, HEADER + 40.0))
+        };
+        assert_eq!(tiles(&m), (Some(Hit::EthTile), Some(Hit::WifiTile)));
+        // No adapter, or one switching right now: nothing to click.
+        m.eth = Tile { title: "Ethernet".into(), sub: "No adapter".into(), off: true, ..Default::default() };
+        m.wifi.busy = true;
+        assert_eq!(tiles(&m), (None, None));
     }
 }
