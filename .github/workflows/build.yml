@@ -86,7 +86,10 @@ jobs:
           if ($LASTEXITCODE) { throw 'could not make a test user' }
           $cred = [pscredential]::new("$env:COMPUTERNAME\$name", (ConvertTo-SecureString $plain -AsPlainText -Force))
           $work = 'C:\Users\Public\nf-smoke'
-          New-Item -ItemType Directory -Force $work | Out-Null
+          New-Item -ItemType Directory -Force "$work\temp" | Out-Null
+          icacls $work /grant "${name}:(OI)(CI)F" /T | Out-Null
+          # A process started with other credentials gets this one's environment: its own %TEMP%, not the admin's.
+          $env:TEMP = "$work\temp"; $env:TMP = "$work\temp"
           $out = "$work\smoke.txt"; $err = "$work\smoke-err.txt"
           $p = Start-Process $env:INSTALLED -ArgumentList '--smoke' -Credential $cred -LoadUserProfile -WorkingDirectory $work `
             -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
