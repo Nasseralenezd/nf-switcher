@@ -1,0 +1,58 @@
+# Builds a release when a version tag (v1.2.3) is pushed: runs the tests on Windows, builds the setup with
+# tools/build-setup.ps1 (with rc.exe, so the icon and the manifest are in: without the manifest NF Switcher doesn't
+# start), and makes a DRAFT release with the setup attached. Check the draft, write its notes, then publish it:
+# NF Switcher's update check only sees published releases.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag matches Cargo.toml's version
+        shell: bash
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$v" ]; then echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $v"; exit 1; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Find rc.exe
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' | Sort-Object FullName | Select-Object -Last 1
+          if (-not $rc) { throw 'rc.exe not found: the setup would have no manifest' }
+          "NFSW_RC=$($rc.FullName)" >> $env:GITHUB_ENV
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fetch
+          cargo test 2>&1 | tee test.log
+
+      - name: Say which tests failed
+        if: failure()
+        shell: bash
+        run: grep -E "panicked at|^test .* FAILED|^---- " -A4 test.log | head -60 | sed 's/^/::error::/' || true
+
+      - name: Build the setup
+        shell: pwsh
+        run: powershell -NoProfile -File tools/build-setup.ps1
+
+      - name: Draft the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          f="dist/NF-Switcher-Setup-$VERSION.exe"
+          hash=$(sha256sum "$f" | cut -d' ' -f1 | tr a-f A-F)
+          gh release create "$GITHUB_REF_NAME" "$f" --draft --verify-tag --title "NF Switcher $VERSION" \
+            --notes "Draft from the Release workflow. SHA-256 of \`NF-Switcher-Setup-$VERSION.exe\`: $hash"

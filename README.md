@@ -299,6 +299,8 @@ cargo build --release
 cargo test
 ```
 
+- Pushing a version tag (`v0.1.7`, matching `Cargo.toml`) runs `.github/workflows/release.yml` on Windows: the tests,
+  then `tools/build-setup.ps1`, then a draft release with the setup attached. Publish the draft to offer the update.
 - `powershell -NoProfile -File tools/build-setup.ps1` builds the app, then the installer with the app inside it,
   and copies it to `dist\NF-Switcher-Setup-<version>.exe`. `--sandbox DIR` makes the installer install and uninstall
   everything under DIR instead (no registry, no task, no Program Files), for testing.
