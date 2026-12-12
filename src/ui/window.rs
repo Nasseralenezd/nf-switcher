@@ -972,6 +972,14 @@ impl Flyout {
             WM_ADAPTER_DONE => {
                 if let Some(switched) = crate::netdev::take_switched() {
                     self.app.end_switch(switched);
+                    if let Some((guid, prefer)) = self.app.take_wifi_to_connect() {
+                        // On its own thread: Windows takes a few seconds to get a just-enabled Wi-Fi ready.
+                        std::thread::spawn(move || match crate::net::wifi_connect_when_ready(&guid, prefer.as_deref()) {
+                            Ok(Some(p)) => crate::app::log(&format!("connecting Wi-Fi to {p} (just enabled)")),
+                            Ok(None) => crate::app::log("Wi-Fi connected by itself after enabling it"),
+                            Err(e) => crate::app::log(&format!("connecting Wi-Fi after enabling it: {e}")),
+                        });
+                    }
                     // Now, not only when Windows' notifications settle: a disabled adapter shows it at once.
                     self.app.refresh_net();
                     if self.app.switching.is_some() {

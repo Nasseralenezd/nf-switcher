@@ -208,8 +208,13 @@ follow the switch.
 With Ethernet plugged in, Windows' default "minimize simultaneous connections" policy can disconnect a Wi-Fi network
 that connected automatically (on the developer's PC, about 30 minutes after Ethernet came up). NF Switcher leaves
 that policy alone. Instead, while apps are pinned, it connects Wi-Fi again with the network Windows already knows,
-and the "Wi-Fi isn't connected" message has a **Connect Wi-Fi** button. The automatic reconnect is new and hasn't
-been tested on a real Wi-Fi drop yet.
+and the "Wi-Fi isn't connected" message has a **Connect Wi-Fi** button. Turning Wi-Fi on with its tile connects it
+too. The automatic reconnect is new and hasn't been tested on a real Wi-Fi drop yet.
+
+Which network: the one it was last on, else your usual one. That means one of your saved networks with a password
+over an open one, then one set to connect automatically, then Windows' own order. With Windows' **Location** setting
+off, Windows doesn't tell apps which networks are in range (since Windows 11 24H2), so NF Switcher picks from all your
+saved networks. The Wi-Fi tile then shows "Wi-Fi" without the network's name.
 
 </details>
 
@@ -299,6 +304,11 @@ cargo build --release
 cargo test
 ```
 
+- Every push runs `.github/workflows/build.yml` on Windows: the tests, `tools/build-setup.ps1`, an install the way
+  **Update now** does it, the smoke test as an ordinary user, the screens (`--shots`, `--uitest`) and an uninstall.
+  Pushing a version tag (`v0.1.7`, matching `Cargo.toml`) also publishes the release with the setup, so **Update now**
+  offers it. Its notes are `.github/release-notes/<version>.md` (write them in the version's commit), plus the setup's
+  SHA-256.
 - `powershell -NoProfile -File tools/build-setup.ps1` builds the app, then the installer with the app inside it,
   and copies it to `dist\NF-Switcher-Setup-<version>.exe`. `--sandbox DIR` makes the installer install and uninstall
   everything under DIR instead (no registry, no task, no Program Files), for testing.
