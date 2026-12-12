@@ -37,6 +37,8 @@ pub struct App {
     /// needs saying (it failed, or Windows finishes it at the next restart).
     pub switching: Option<Switching>,
     pub switch_note: Option<Banner>,
+    /// A Wi-Fi adapter its tile just turned on, for the flyout to connect (take_wifi_to_connect()).
+    wifi_to_connect: Option<String>,
     pub error: Option<EngineError>,
     pub applied: Applied,
     last_plan: Option<Plan>,
@@ -67,6 +69,9 @@ pub struct Switching {
     pub name: String,
     /// Which tile it was clicked on (the Wi-Fi one or the Ethernet one).
     pub wifi: bool,
+    /// The adapter's own kind (the "Wi-Fi" tile can stand for an Ethernet adapter picked in Settings), kept from the
+    /// start: while it's being enabled, the adapter may be out of the list.
+    pub kind: Kind,
     /// Windows is done; the adapter just hasn't shown it yet (an enabled one takes a moment to reappear).
     pub done: bool,
 }
@@ -168,6 +173,7 @@ impl App {
             autostart: crate::autostart::exists(),
             switching: None,
             switch_note: None,
+            wifi_to_connect: None,
             error,
             applied: Applied::default(),
             last_plan: None,
@@ -229,7 +235,7 @@ impl App {
         }
         let a = self.tile_adapter(wifi)?;
         let name = if a.kind == Kind::Wifi { "Wi-Fi".to_string() } else { a.alias.clone() };
-        let s = Switching { guid: a.guid.clone(), enable: a.disabled(), name, wifi, done: false };
+        let s = Switching { guid: a.guid.clone(), enable: a.disabled(), name, wifi, kind: a.kind, done: false };
         log(&format!("{} {} ({})", if s.enable { "enabling" } else { "disabling" }, s.name, s.guid));
         self.switch_note = None;
         self.switching = Some(s.clone());
@@ -243,6 +249,9 @@ impl App {
         if let (Ok(false), Some(s)) = (&done.result, self.switching.as_mut()) {
             log(&format!("{verb}d {}", s.name));
             s.done = true;
+            if done.enable && s.kind == Kind::Wifi {
+                self.wifi_to_connect = Some(s.guid.clone());
+            }
             return;
         }
         let name = self.switching.take().map(|s| s.name).unwrap_or_else(|| "the adapter".into());
@@ -282,6 +291,14 @@ impl App {
     /// The flyout's fallback timer: the switch is over even if the adapter never showed it.
     pub fn settle_now(&mut self) {
         self.settle_switch(true);
+    }
+
+    /// Wi-Fi was just turned on from its tile: the adapter to connect, and the network it was last seen on. Windows
+    /// often leaves a just-enabled Wi-Fi unconnected while Ethernet is plugged in. Whether apps are pinned or not:
+    /// turning it on is asking for it.
+    pub fn take_wifi_to_connect(&mut self) -> Option<(String, Option<String>)> {
+        let guid = self.wifi_to_connect.take()?;
+        (!self.stopped).then(|| (guid, self.last_profile.clone()))
     }
 
     /// "Connect Wi-Fi", and the automatic attempt (at most once a minute, so it never fights Windows or the user).
@@ -893,6 +910,7 @@ mod tests {
             autostart: false,
             switching: None,
             switch_note: None,
+            wifi_to_connect: None,
             error: None,
             applied: Applied::default(),
             last_plan: None,
@@ -1165,6 +1183,30 @@ mod tests {
         assert!(a.switching.is_some());
         a.settle_now();
         assert!(a.switching.is_none());
+        assert!(a.take_wifi_to_connect().is_none(), "turning an adapter off, or Ethernet on, connects nothing");
+    }
+
+    #[test]
+    fn wifi_turned_on_from_its_tile_is_connected() {
+        let mut wifi = iface(Kind::Wifi, "{W}", 2, false, false, false);
+        wifi.status = crate::net::Status::Disabled;
+        let (mut a, _) = app_with(vec![iface(Kind::Ethernet, "{E}", 1, true, false, true), wifi]);
+        a.last_profile = Some("Home".into());
+        let done = |result| crate::netdev::Switched { guid: "{W}".into(), enable: true, result };
+        // Windows refused, or finishes at the next restart: nothing to connect yet.
+        for result in [Err("Access is denied.".to_string()), Ok(true)] {
+            a.begin_switch(true).unwrap();
+            a.end_switch(done(result));
+            assert!(a.take_wifi_to_connect().is_none());
+        }
+        // Enabled, with no app pinned: still connected, once. Even when the adapter is out of the list as Windows
+        // finishes (no longer disabled, not back yet).
+        assert!(a.cfg.pinned().is_empty());
+        a.begin_switch(true).unwrap();
+        a.ifaces.retain(|i| i.guid != "{W}");
+        a.end_switch(done(Ok(false)));
+        assert_eq!(a.take_wifi_to_connect(), Some(("{W}".into(), Some("Home".into()))));
+        assert!(a.take_wifi_to_connect().is_none());
     }
 
     #[test]

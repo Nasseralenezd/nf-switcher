@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows::core::GUID;
-use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NdisPhysicalMedium802_3, NET_LUID_LH};
 use windows::Win32::NetworkManagement::WiFi::*;
@@ -317,60 +317,175 @@ pub fn snapshot() -> Vec<Iface> {
     out
 }
 
-/// Connects a Wi-Fi adapter to a network Windows already has a saved profile for, as clicking it in Windows' Wi-Fi
-/// list does: `prefer` (the network it was last on) if it's in range, else the strongest saved one. Returns the
-/// profile used. The connection itself completes in the background; the adapter notifications report it.
-pub fn wifi_connect(adapter_guid: &str, prefer: Option<&str>) -> Result<String, String> {
-    let g = GUID::try_from(adapter_guid.trim_matches(|c| c == '{' || c == '}')).map_err(|_| "bad adapter id".to_string())?;
+/// A Wi-Fi network Windows has saved (a profile), as wifi_connect() weighs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub profile: String,
+    /// It signs in with a password (or a work sign-in): not an open network.
+    pub password: bool,
+    /// "Connect automatically" is on for it.
+    pub auto: bool,
+}
+
+/// Which saved network to connect: `prefer` (the one it was last seen on), else one with a password, then one that
+/// connects automatically, then the first in Windows' own order (Windows moves a network you pick by hand to the top).
+/// So an open network you once joined never wins over the home network.
+pub fn pick_saved<'a>(saved: &'a [Saved], prefer: Option<&str>) -> Option<&'a Saved> {
+    saved
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, s)| (prefer == Some(s.profile.as_str()), s.password, s.auto, std::cmp::Reverse(*i)))
+        .map(|(_, s)| s)
+}
+
+/// From a profile's XML: does it need a password (any sign-in but open and Enhanced Open, or WEP), and does it connect
+/// automatically?
+pub fn profile_flags(xml: &str) -> (bool, bool) {
+    let tag = |name: &str| {
+        let open = format!("<{name}>");
+        let start = xml.find(&open)? + open.len();
+        let end = start + xml[start..].find('<')?;
+        Some(xml[start..end].trim().to_ascii_lowercase())
+    };
+    let auth = tag("authentication").unwrap_or_default();
+    let password = match auth.as_str() {
+        "" | "open" | "owe" => tag("encryption").as_deref() == Some("wep"),
+        _ => true,
+    };
+    (password, tag("connectionMode").as_deref() == Some("auto"))
+}
+
+/// A handle to Windows' Wi-Fi service, closed on drop.
+struct Wlan(HANDLE);
+
+impl Wlan {
+    fn open() -> Option<Wlan> {
+        let (mut ver, mut h) = (0u32, HANDLE::default());
+        (unsafe { WlanOpenHandle(2, None, &mut ver, &mut h) } == 0).then_some(Wlan(h))
+    }
+}
+
+impl Drop for Wlan {
+    fn drop(&mut self) {
+        unsafe { WlanCloseHandle(self.0, None) };
+    }
+}
+
+fn adapter_id(guid: &str) -> Option<GUID> {
+    GUID::try_from(guid.trim_matches(|c| c == '{' || c == '}')).ok()
+}
+
+fn wide(s: &[u16]) -> String {
+    String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
+}
+
+/// The networks Windows has saved for an adapter, in its own order. Reading them needs no Location access.
+fn saved_networks(w: &Wlan, g: &GUID) -> Vec<Saved> {
+    let mut out = Vec::new();
     unsafe {
-        let mut ver = 0u32;
-        let mut h = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut ver, &mut h) != 0 {
-            return Err("the Wi-Fi service isn't available".into());
+        let mut list: *mut WLAN_PROFILE_INFO_LIST = std::ptr::null_mut();
+        if WlanGetProfileList(w.0, g, None, &mut list) != 0 || list.is_null() {
+            return out;
         }
-        let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-        let r = WlanGetAvailableNetworkList(h, &g, 0, None, &mut list);
-        if r != 0 || list.is_null() {
-            WlanCloseHandle(h, None);
-            return Err(format!("listing Wi-Fi networks failed ({r})"));
-        }
-        let nets = std::slice::from_raw_parts((*list).Network.as_ptr(), (*list).dwNumberOfItems as usize);
-        let mut best: Option<(String, bool, u32)> = None;
-        for n in nets {
-            if n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE == 0 || !n.bNetworkConnectable.as_bool() {
+        for p in std::slice::from_raw_parts((*list).ProfileInfo.as_ptr(), (*list).dwNumberOfItems as usize) {
+            let profile = wide(&p.strProfileName);
+            if profile.is_empty() {
                 continue;
             }
-            let p = &n.strProfileName;
-            let name = String::from_utf16_lossy(&p[..p.iter().position(|&c| c == 0).unwrap_or(p.len())]);
-            if name.is_empty() {
-                continue;
-            }
-            let cand = (name.clone(), prefer == Some(name.as_str()), n.wlanSignalQuality);
-            let better = match &best {
-                None => true,
-                Some((_, bp, bq)) => (cand.1, cand.2) > (*bp, *bq),
+            let name = windows::core::HSTRING::from(profile.as_str());
+            let mut xml = windows::core::PWSTR::null();
+            // No WLAN_PROFILE_GET_PLAINTEXT_KEY: the password stays encrypted, and only its presence is read.
+            let r = WlanGetProfile(w.0, g, windows::core::PCWSTR(name.as_ptr()), None, &mut xml, None, None);
+            let (password, auto) = if r == 0 && !xml.is_null() {
+                let f = profile_flags(&xml.to_string().unwrap_or_default());
+                WlanFreeMemory(xml.0 as *const _);
+                f
+            } else {
+                (false, false)
             };
-            if better {
-                best = Some(cand);
-            }
+            out.push(Saved { profile, password, auto });
         }
         WlanFreeMemory(list as *const _);
-        let Some((profile, _, _)) = best else {
-            WlanCloseHandle(h, None);
-            return Err("no saved Wi-Fi network in range".into());
+    }
+    out
+}
+
+/// Connects a Wi-Fi adapter to a network Windows already has saved, as clicking it in Windows' Wi-Fi list does: the
+/// pick_saved() one among those in range. Since Windows 11 24H2, seeing what's in range needs Location to be on, for
+/// apps too; without it Windows says access denied, and the pick is made from all saved networks. Returns what it
+/// did, for the log. The connection itself completes in the background; the adapter notifications report it.
+pub fn wifi_connect(adapter_guid: &str, prefer: Option<&str>) -> Result<String, String> {
+    let g = adapter_id(adapter_guid).ok_or("bad adapter id")?;
+    let w = Wlan::open().ok_or("the Wi-Fi service isn't available")?;
+    let mut saved = saved_networks(&w, &g);
+    if saved.is_empty() {
+        return Err("Windows has no saved Wi-Fi network for it".into());
+    }
+    let mut note = "";
+    unsafe {
+        let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+        let r = WlanGetAvailableNetworkList(w.0, &g, 0, None, &mut list);
+        if r == 0 && !list.is_null() {
+            let nets = std::slice::from_raw_parts((*list).Network.as_ptr(), (*list).dwNumberOfItems as usize);
+            let in_range: Vec<String> = nets
+                .iter()
+                .filter(|n| n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0 && n.bNetworkConnectable.as_bool())
+                .map(|n| wide(&n.strProfileName))
+                .collect();
+            WlanFreeMemory(list as *const _);
+            saved.retain(|s| in_range.contains(&s.profile));
+        } else if r == ERROR_ACCESS_DENIED.0 {
+            note = " (Location is off, so it isn't checked to be in range)";
+        } else {
+            return Err(format!("listing Wi-Fi networks failed ({r})"));
+        }
+    }
+    let profile = pick_saved(&saved, prefer).ok_or("no saved Wi-Fi network in range")?.profile.clone();
+    let name = windows::core::HSTRING::from(profile.as_str());
+    let params = WLAN_CONNECTION_PARAMETERS {
+        wlanConnectionMode: wlan_connection_mode_profile,
+        strProfile: windows::core::PCWSTR(name.as_ptr()),
+        pDot11Ssid: std::ptr::null_mut(),
+        pDesiredBssidList: std::ptr::null_mut(),
+        dot11BssType: dot11_BSS_type_any,
+        dwFlags: 0,
+    };
+    let r = unsafe { WlanConnect(w.0, &g, &params, None) };
+    if r == 0 { Ok(format!("{profile}{note}")) } else { Err(format!("connecting to {profile} failed ({r})")) }
+}
+
+/// Where Windows' Wi-Fi service is with an adapter; None while it doesn't have it (just enabled) or isn't running.
+fn wifi_state(adapter_guid: &str) -> Option<WLAN_INTERFACE_STATE> {
+    let g = adapter_id(adapter_guid)?;
+    let w = Wlan::open()?;
+    unsafe {
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(w.0, None, &mut list) != 0 || list.is_null() {
+            return None;
+        }
+        let items = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize);
+        let state = items.iter().find(|i| i.InterfaceGuid == g).map(|i| i.isState);
+        WlanFreeMemory(list as *const _);
+        state
+    }
+}
+
+/// wifi_connect() for a Wi-Fi adapter that was just turned on: Windows' Wi-Fi service takes a few seconds to take it
+/// up and see networks, so this tries for up to 20 s. Ok(None): Windows connected it by itself first, and that's left
+/// as it is. Blocks: run it on its own thread.
+pub fn wifi_connect_when_ready(adapter_guid: &str, prefer: Option<&str>) -> Result<Option<String>, String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let r = match wifi_state(adapter_guid) {
+            Some(s) if s == wlan_interface_state_connected => return Ok(None),
+            Some(s) if s == wlan_interface_state_disconnected => wifi_connect(adapter_guid, prefer).map(Some),
+            // Not taken up yet, or Windows is connecting it itself (which it may give up on).
+            _ => Err("Windows' Wi-Fi service didn't get it ready in time".into()),
         };
-        let wide = windows::core::HSTRING::from(profile.as_str());
-        let params = WLAN_CONNECTION_PARAMETERS {
-            wlanConnectionMode: wlan_connection_mode_profile,
-            strProfile: windows::core::PCWSTR(wide.as_ptr()),
-            pDot11Ssid: std::ptr::null_mut(),
-            pDesiredBssidList: std::ptr::null_mut(),
-            dot11BssType: dot11_BSS_type_any,
-            dwFlags: 0,
-        };
-        let r = WlanConnect(h, &g, &params, None);
-        WlanCloseHandle(h, None);
-        if r == 0 { Ok(profile) } else { Err(format!("connecting to {profile} failed ({r})")) }
+        match r {
+            Err(_) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_secs(1)),
+            r => return r,
+        }
     }
 }
 
@@ -508,6 +623,54 @@ mod tests {
         let i = Iface::from_disabled(d);
         assert!(i.disabled() && !i.up() && !i.default_route && i.ipv4.is_empty());
         assert_eq!((i.luid, i.alias.as_str()), (1_689_399_632_855_040, "Ethernet"));
+    }
+
+    fn saved(profile: &str, password: bool, auto: bool) -> Saved {
+        Saved { profile: profile.into(), password, auto }
+    }
+
+    #[test]
+    fn the_usual_network_wins_over_an_open_one() {
+        // In Windows' order: an open café network picked by hand last, then the home network.
+        let list = vec![saved("Cafe", false, true), saved("Home", true, true), saved("Phone", true, false)];
+        assert_eq!(pick_saved(&list, None).unwrap().profile, "Home");
+        assert_eq!(pick_saved(&list, Some("Phone")).unwrap().profile, "Phone", "the network it was last on first");
+        assert_eq!(pick_saved(&list, Some("Gone")).unwrap().profile, "Home");
+        // Two alike: Windows' order decides.
+        let two = vec![saved("Home", true, true), saved("Work", true, true)];
+        assert_eq!(pick_saved(&two, None).unwrap().profile, "Home");
+        assert_eq!(pick_saved(&[saved("Cafe", false, false)], None).unwrap().profile, "Cafe", "an open one is still a pick");
+        assert!(pick_saved(&[], None).is_none());
+    }
+
+    #[test]
+    fn profile_xml_says_password_and_auto() {
+        let xml = |mode: &str, auth: &str, enc: &str| {
+            format!(
+                r#"<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>N</name>
+                <connectionType>ESS</connectionType><connectionMode>{mode}</connectionMode><MSM><security><authEncryption>
+                <authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>false</useOneX></authEncryption>
+                </security></MSM></WLANProfile>"#
+            )
+        };
+        assert_eq!(profile_flags(&xml("auto", "WPA3SAE", "AES")), (true, true));
+        assert_eq!(profile_flags(&xml("manual", "WPA2PSK", "AES")), (true, false));
+        assert_eq!(profile_flags(&xml("auto", "WPA2", "AES")), (true, true), "a work sign-in");
+        assert_eq!(profile_flags(&xml("auto", "open", "none")), (false, true));
+        assert_eq!(profile_flags(&xml("auto", "OWE", "AES")), (false, true), "Enhanced Open has no password");
+        assert_eq!(profile_flags(&xml("auto", "open", "WEP")), (true, true));
+        assert_eq!(profile_flags(""), (false, false));
+    }
+
+    #[test]
+    fn saved_networks_read_this_pc_without_changing_it() {
+        // Read-only: names, and whether they have a password (never the password itself). May be empty.
+        let Some(w) = Wlan::open() else { return };
+        for i in snapshot().iter().filter(|i| i.kind == Kind::Wifi && !i.disabled()) {
+            for s in saved_networks(&w, &adapter_id(&i.guid).unwrap()) {
+                assert!(!s.profile.is_empty());
+            }
+        }
     }
 
     #[test]
