@@ -33,6 +33,10 @@ pub struct App {
     pub installed_copy: bool,
     /// "Start with Windows": the sign-in task exists (read once at start, then kept up to date here).
     pub autostart: bool,
+    /// An adapter being turned on or off from its tile (it takes a few seconds), and how the last one went when that
+    /// needs saying (it failed, or Windows finishes it at the next restart).
+    pub switching: Option<Switching>,
+    pub switch_note: Option<Banner>,
     pub error: Option<EngineError>,
     pub applied: Applied,
     last_plan: Option<Plan>,
@@ -53,6 +57,16 @@ pub enum Updating {
     Installing,
     /// The download or the check failed (the reason went to the log); "Download" opens the page instead.
     Failed,
+}
+
+/// Turning an adapter on or off: which one, which way, and its name for messages.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Switching {
+    pub guid: String,
+    pub enable: bool,
+    pub name: String,
+    /// Windows is done; the adapter just hasn't shown it yet (an enabled one takes a moment to reappear).
+    pub done: bool,
 }
 
 /// Is this exe the installed NF Switcher (in the folder Settings › Apps' entry names)? A copy run from somewhere
@@ -150,6 +164,8 @@ impl App {
             updating: Updating::No,
             installed_copy: installed_copy(),
             autostart: crate::autostart::exists(),
+            switching: None,
+            switch_note: None,
             error,
             applied: Applied::default(),
             last_plan: None,
@@ -166,6 +182,7 @@ impl App {
     pub fn refresh_net(&mut self) {
         self.ifaces = net::snapshot();
         self.default_index = net::default_route_index();
+        self.settle();
         if let Some(p) = self.target().filter(|t| t.up()).and_then(|t| t.profile.clone()) {
             self.last_profile = Some(p);
         }
@@ -177,7 +194,75 @@ impl App {
     fn wifi_wanted(&self) -> bool {
         matches!(self.error, None | Some(EngineError::Failed(_)))
             && !self.cfg.pinned().is_empty()
-            && self.target().is_some_and(|t| t.kind == Kind::Wifi && !t.up())
+            && self.target().is_some_and(|t| t.kind == Kind::Wifi && !t.up() && !t.disabled())
+    }
+
+    /// The adapter a tile stands for: the Ethernet one, or the one pinned apps use (the "Wi-Fi" tile).
+    pub fn tile_adapter(&self, wifi: bool) -> Option<&Iface> {
+        if wifi { self.target() } else { net::pick_ethernet(&self.ifaces) }
+    }
+
+    /// A click on a tile (or "Enable Wi-Fi"): turns its adapter off, or back on when it's disabled. Returns what to
+    /// switch, for the flyout to run on its own thread; None without admin, or while another switch runs.
+    pub fn begin_switch(&mut self, wifi: bool) -> Option<Switching> {
+        if !self.admin || self.stopped || self.switching.is_some() {
+            return None;
+        }
+        let a = self.tile_adapter(wifi)?;
+        let name = if a.kind == Kind::Wifi { "Wi-Fi".to_string() } else { a.alias.clone() };
+        let s = Switching { guid: a.guid.clone(), enable: a.disabled(), name, done: false };
+        log(&format!("{} {} ({})", if s.enable { "enabling" } else { "disabling" }, s.name, s.guid));
+        self.switch_note = None;
+        self.switching = Some(s.clone());
+        Some(s)
+    }
+
+    /// Windows finished the switch (the caller reads the adapters again). Done: the tile keeps saying "Enabling…"
+    /// until the adapter shows it (settle()), so it doesn't flash "No adapter" in between.
+    pub fn end_switch(&mut self, done: crate::netdev::Switched) {
+        let (verb, state) = if done.enable { ("enable", "on") } else { ("disable", "off") };
+        if let (Ok(false), Some(s)) = (&done.result, self.switching.as_mut()) {
+            log(&format!("{verb}d {}", s.name));
+            s.done = true;
+            return;
+        }
+        let name = self.switching.take().map(|s| s.name).unwrap_or_else(|| "the adapter".into());
+        match done.result {
+            Ok(false) => {}
+            Ok(true) => {
+                log(&format!("{verb}d {name}: Windows finishes it at the next restart"));
+                self.switch_note = Some(Banner {
+                    tone: Tone::Warn,
+                    text: format!("Windows turns {name} {state} when the PC restarts."),
+                    button: None,
+                });
+            }
+            Err(e) => {
+                log(&format!("couldn't {verb} {name}: {e}"));
+                self.switch_note =
+                    Some(Banner { tone: Tone::Error, text: format!("Couldn't {verb} {name}: {}", e.trim_end()), button: None });
+            }
+        }
+    }
+
+    /// A finished switch is over once the adapters show it: an enabled one is back in the list, a disabled one says so
+    /// (or is gone). `force`: it's been long enough, whatever they show.
+    fn settle_switch(&mut self, force: bool) {
+        let Some(s) = self.switching.as_ref().filter(|s| s.done) else { return };
+        let now = self.ifaces.iter().find(|i| i.guid.eq_ignore_ascii_case(&s.guid));
+        let shown = if s.enable { now.is_some_and(|i| !i.disabled()) } else { now.is_none_or(|i| i.disabled()) };
+        if shown || force {
+            self.switching = None;
+        }
+    }
+
+    fn settle(&mut self) {
+        self.settle_switch(false);
+    }
+
+    /// The flyout's fallback timer: the switch is over even if the adapter never showed it.
+    pub fn settle_now(&mut self) {
+        self.settle_switch(true);
     }
 
     /// "Connect Wi-Fi", and the automatic attempt (at most once a minute, so it never fights Windows or the user).
@@ -560,6 +645,9 @@ impl App {
             }
             None => {}
         }
+        if let Some(b) = &self.switch_note {
+            return Some(b.clone());
+        }
         let vpn = self.default_index.is_some_and(|d| d != 0 && !self.ifaces.iter().any(|i| i.index == d));
         if pinned && vpn {
             return Some(Banner {
@@ -581,6 +669,11 @@ impl App {
                 WifiDown::Block => "are blocked until it's back",
                 WifiDown::Fallback => "use the default route until it's back",
             };
+            if t.disabled() {
+                // Turned off on purpose (here or in Settings): one click turns it back on.
+                let button = (self.admin && self.switching.is_none()).then(|| format!("Enable {label}"));
+                return Some(Banner { tone: Tone::Warn, text: format!("{label} is disabled. Pinned apps {what}."), button });
+            }
             let button = (t.kind == Kind::Wifi).then(|| "Connect Wi-Fi".to_string());
             return Some(Banner { tone: Tone::Warn, text: format!("{label} isn't connected. Pinned apps {what}."), button });
         }
@@ -595,6 +688,9 @@ impl App {
     }
 
     fn ip_text(i: &Iface) -> String {
+        if i.disabled() {
+            return "Disabled".into();
+        }
         if !i.up() {
             return "Not connected".into();
         }
@@ -607,27 +703,23 @@ impl App {
         m.footer = if self.admin { "Admin".into() } else { "Not admin".into() };
         m.banner = self.banner();
         m.eth = match net::pick_ethernet(&self.ifaces) {
-            Some(e) => Tile {
-                title: if e.default_route { "Ethernet · default".into() } else { "Ethernet".into() },
-                sub: App::ip_text(e),
-                on: false,
-                off: !e.up(),
-            },
-            None => Tile { title: "Ethernet".into(), sub: "No adapter".into(), on: false, off: true },
+            Some(e) => {
+                let title = if e.default_route { "Ethernet · default".into() } else { "Ethernet".into() };
+                self.tile(e, title, false)
+            }
+            None => Tile { title: "Ethernet".into(), sub: "No adapter".into(), off: true, ..Default::default() },
         };
         let any_pinned = !self.cfg.pinned().is_empty();
         m.wifi = match self.target() {
-            Some(t) => Tile {
-                title: match (&t.ssid, t.kind) {
+            Some(t) => {
+                let title = match (&t.ssid, t.kind) {
                     (Some(s), Kind::Wifi) => format!("Wi-Fi · {s}"),
                     (None, Kind::Wifi) => "Wi-Fi".into(),
                     _ => t.alias.clone(),
-                },
-                sub: App::ip_text(t),
-                on: t.up() && any_pinned && self.error.is_none(),
-                off: !t.up(),
-            },
-            None => Tile { title: "Wi-Fi".into(), sub: "No adapter".into(), on: false, off: true },
+                };
+                self.tile(t, title, t.up() && any_pinned && self.error.is_none())
+            }
+            None => Tile { title: "Wi-Fi".into(), sub: "No adapter".into(), off: true, ..Default::default() },
         };
         let rules: Vec<(String, String, bool)> =
             self.cfg.apps.iter().map(|a| (a.name.clone(), a.path.clone(), a.route == Route::Wifi)).collect();
@@ -665,8 +757,30 @@ impl App {
             "Windows ignores these policies unless its Route Policies option is on, so NF Switcher turns it on while an \
              app is pinned (until the next restart at most) and puts it back afterwards."
                 .into(),
+            "Clicking the Ethernet or Wi-Fi tile disables or enables that adapter, as Settings › Network adapters does. \
+             It stays that way, also after quitting or a restart, until you click it again."
+                .into(),
             format!("Settings: {}", crate::config::config_path().display()),
         ];
+    }
+
+    /// A connection tile: its adapter's address or state, and its on/off switch (showing where it's going while it
+    /// switches). `on`: it carries the pinned apps right now.
+    fn tile(&self, i: &Iface, title: String, on: bool) -> Tile {
+        let busy = self.switching.as_ref().filter(|s| s.guid.eq_ignore_ascii_case(&i.guid));
+        let sub = match busy {
+            Some(s) if s.enable => "Enabling…".into(),
+            Some(_) => "Disabling…".into(),
+            None => App::ip_text(i),
+        };
+        Tile {
+            title,
+            sub,
+            on: on && busy.is_none(),
+            off: !i.up(),
+            power: Some(busy.map_or(!i.disabled(), |s| s.enable)),
+            busy: busy.is_some(),
+        }
     }
 
     /// Adapters that can carry pinned apps: connected ones other than the default route, plus the current pick.
@@ -678,6 +792,7 @@ impl App {
             .filter(|i| (i.up() && !i.default_route) || picked.is_some_and(|p| i.guid.eq_ignore_ascii_case(p)))
             .map(|i| {
                 let detail = match (&i.ssid, i.up()) {
+                    (_, false) if i.disabled() => format!("{} · disabled", i.desc),
                     (Some(s), true) => format!("{} · {s}", i.desc),
                     (None, true) => format!("{} · {}", i.desc, App::ip_text(i)),
                     (_, false) => format!("{} · not connected", i.desc),
@@ -755,6 +870,8 @@ mod tests {
             updating: Updating::No,
             installed_copy: true,
             autostart: false,
+            switching: None,
+            switch_note: None,
             error: None,
             applied: Applied::default(),
             last_plan: None,
@@ -963,6 +1080,89 @@ mod tests {
         assert!(m.selected.is_empty());
         assert_eq!(m.picks.iter().filter(|p| p.added).count(), 2);
         assert!(m.picks.iter().any(|p| !p.added && p.path.ends_with("game.exe")));
+    }
+
+    #[test]
+    fn a_tile_turns_its_adapter_off_and_on() {
+        let mut eth = iface(Kind::Ethernet, "{E}", 1, false, false, false);
+        eth.status = crate::net::Status::Disabled;
+        let (mut a, _) = app_with(vec![eth, iface(Kind::Wifi, "{W}", 2, true, false, true)]);
+        let mut m = Model::default();
+        a.fill(&mut m);
+        assert_eq!((m.eth.title.as_str(), m.eth.sub.as_str(), m.eth.power, m.eth.off), ("Ethernet", "Disabled", Some(false), true));
+        assert_eq!(m.wifi.power, Some(true));
+
+        // Without admin nothing is switched.
+        a.admin = false;
+        assert!(a.begin_switch(false).is_none());
+        a.admin = true;
+        let s = a.begin_switch(false).unwrap();
+        assert_eq!((s.guid.as_str(), s.enable, s.name.as_str()), ("{E}", true, "Ethernet"));
+        a.fill(&mut m);
+        assert_eq!((m.eth.sub.as_str(), m.eth.power, m.eth.busy), ("Enabling…", Some(true), true));
+        // One at a time.
+        assert!(a.begin_switch(true).is_none());
+
+        // Windows refused: said in the banner, and the tile is back to what it is.
+        let done = |enable, result| crate::netdev::Switched { guid: "{E}".into(), enable, result };
+        a.end_switch(done(true, Err("Access is denied.\r\n".into())));
+        a.fill(&mut m);
+        assert!(a.switching.is_none() && !m.eth.busy);
+        let b = m.banner.as_ref().unwrap();
+        assert_eq!((b.tone, b.text.as_str()), (Tone::Error, "Couldn't enable Ethernet: Access is denied."));
+
+        // Again, and this time it works: "Enabling…" until the adapter is back in the list, not "No adapter".
+        a.begin_switch(false).unwrap();
+        assert!(a.switch_note.is_none(), "a new switch clears the old message");
+        a.end_switch(done(true, Ok(false)));
+        a.ifaces.remove(0);
+        a.settle();
+        a.fill(&mut m);
+        assert_eq!((m.eth.sub.as_str(), m.eth.busy), ("Enabling…", true));
+        a.ifaces.insert(0, iface(Kind::Ethernet, "{E}", 1, false, false, false));
+        a.settle();
+        a.fill(&mut m);
+        assert_eq!((m.eth.sub.as_str(), m.eth.power, m.eth.busy, m.banner.is_none()), ("Not connected", Some(true), false, true));
+
+        // The Wi-Fi tile switches the Wi-Fi off. Windows finishing at the next restart is said, and it's over.
+        let s = a.begin_switch(true).unwrap();
+        assert_eq!((s.guid.as_str(), s.enable, s.name.as_str()), ("{W}", false, "Wi-Fi"));
+        a.fill(&mut m);
+        assert_eq!((m.wifi.sub.as_str(), m.wifi.power), ("Disabling…", Some(false)));
+        a.end_switch(done(false, Ok(true)));
+        assert!(a.switching.is_none());
+        assert!(a.switch_note.as_ref().is_some_and(|b| b.text == "Windows turns Wi-Fi off when the PC restarts."));
+
+        // A switch the adapters never show ends with the fallback timer.
+        a.switch_note = None;
+        a.begin_switch(true).unwrap();
+        a.end_switch(done(false, Ok(false)));
+        a.settle();
+        assert!(a.switching.is_some());
+        a.settle_now();
+        assert!(a.switching.is_none());
+    }
+
+    #[test]
+    fn a_disabled_wifi_is_offered_back_and_never_reconnected() {
+        let dir = std::env::temp_dir().join(format!("nfsw-app-off-{}", std::process::id()));
+        std::env::set_var("NFSW_DATA_DIR", &dir);
+        let mut wifi = iface(Kind::Wifi, "{W}", 2, false, false, false);
+        wifi.status = crate::net::Status::Disabled;
+        let (mut a, _) = app_with(vec![iface(Kind::Ethernet, "{E}", 1, true, false, true), wifi]);
+        a.cfg.set_route(r"C:\B\brave.exe", "Brave", Route::Wifi);
+        assert!(!a.wifi_wanted(), "turned off on purpose: no automatic reconnect");
+        let mut m = Model::default();
+        a.fill(&mut m);
+        assert_eq!((m.wifi.sub.as_str(), m.wifi.power, m.wifi.on), ("Disabled", Some(false), false));
+        let b = m.banner.clone().unwrap();
+        assert_eq!(b.text, "Wi-Fi is disabled. Pinned apps use the default route until it's back.");
+        assert_eq!(b.button.as_deref(), Some("Enable Wi-Fi"));
+        // The banner's button is the Wi-Fi tile's click: it enables the pin target.
+        assert!(a.begin_switch(true).is_some_and(|s| s.enable && s.guid == "{W}"));
+        a.fill(&mut m);
+        assert!(m.banner.unwrap().button.is_none(), "no second click while it's enabling");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

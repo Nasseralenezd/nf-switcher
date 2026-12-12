@@ -37,6 +37,8 @@ const WM_UPDATE: u32 = WM_APP + 3;
 /// "Update now": the download moved on / finished (posted by its thread).
 const WM_UPDATE_PROGRESS: u32 = WM_APP + 4;
 const WM_UPDATE_READY: u32 = WM_APP + 5;
+/// An adapter finished turning on or off (posted by its thread).
+const WM_ADAPTER_DONE: u32 = WM_APP + 6;
 const T_NET: usize = 1;
 const T_ACTIVITY: usize = 2;
 const T_CARET: usize = 3;
@@ -49,6 +51,8 @@ const T_TRAY: usize = 9;
 const T_UPDATE: usize = 10;
 /// "Update now": the setup should have closed this copy by now; if not, it failed (and says so itself).
 const T_INSTALLING: usize = 11;
+/// An adapter switch Windows finished: its tile stops saying "Enabling…" by now, even if the adapter never showed it.
+const T_SETTLE: usize = 12;
 /// The update check: once, 20 s after start (the network may not be up yet at sign-in).
 const UPDATE_FIRST_MS: u32 = 20_000;
 const TRAY_ID: u32 = 1;
@@ -370,6 +374,8 @@ impl Flyout {
             let _ = KillTimer(Some(self.hwnd), T_CARET);
             let _ = KillTimer(Some(self.hwnd), T_FOCUS);
         }
+        // A failed adapter switch was said while the flyout was open; it's not news next time.
+        self.app.switch_note = None;
         // Let go of the GPU target and icons while hidden, and give the memory back.
         self.rt = None;
         self.icons.unbind();
@@ -504,6 +510,16 @@ impl Flyout {
         crate::update::download_async(rel, move || post(WM_UPDATE_PROGRESS), move || post(WM_UPDATE_READY));
     }
 
+    /// A tile's click: turns its adapter off or on, on its own thread (Windows takes a few seconds to stop or start the
+    /// driver); WM_ADAPTER_DONE brings the result back.
+    fn switch_adapter(&mut self, wifi: bool) {
+        let Some(s) = self.app.begin_switch(wifi) else { return };
+        let hwnd = self.hwnd.0 as usize;
+        crate::netdev::set_enabled_async(s.guid, s.enable, move || unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_ADAPTER_DONE, WPARAM(0), LPARAM(0));
+        });
+    }
+
     /// Starts a background check; its result arrives as WM_UPDATE.
     fn check_updates(&self) {
         if !self.app.cfg.settings.check_updates || self.test.is_some() {
@@ -598,12 +614,18 @@ impl Flyout {
     }
 
     fn click(&mut self, h: Hit) -> Effect {
-        let changes = !matches!(h, Hit::AddApp | Hit::Gear | Hit::Back | Hit::Search | Hit::BannerButton | Hit::UpdateDownload);
+        // The tiles only need admin (begin_switch checks): they change Windows' adapters, not NF Switcher's settings.
+        let changes = !matches!(
+            h,
+            Hit::AddApp | Hit::Gear | Hit::Back | Hit::Search | Hit::BannerButton | Hit::UpdateDownload | Hit::EthTile | Hit::WifiTile
+        );
         if changes && self.app.read_only() {
             // The banner already says why (and offers "Restart as admin" when that's it).
             return Effect::None;
         }
         match h {
+            Hit::EthTile => self.switch_adapter(false),
+            Hit::WifiTile => self.switch_adapter(true),
             Hit::Toggle(i) | Hit::AppRow(i) => {
                 self.app.toggle(i);
                 self.app.refresh_activity();
@@ -685,6 +707,8 @@ impl Flyout {
                     Some("Restart as admin") => return Effect::RestartAdmin,
                     Some("Connect Wi-Fi") => self.app.connect_wifi(false),
                     Some("Open Windows Update") => return Effect::OpenUrl(crate::update::WINDOWS_UPDATE.into()),
+                    // "Enable Wi-Fi": the pin target is disabled; the same as clicking its tile.
+                    Some(b) if b.starts_with("Enable ") => self.switch_adapter(true),
                     _ => self.app.retry(),
                 }
             }
@@ -875,6 +899,14 @@ impl Flyout {
                         }
                         self.tray(true);
                     }
+                    T_SETTLE => {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), T_SETTLE);
+                        }
+                        self.app.refresh_net();
+                        self.app.settle_now();
+                        self.refresh();
+                    }
                     T_FOCUS if self.visible && !self.modal => {
                         let fg = unsafe { GetForegroundWindow() };
                         if fg != self.hwnd && fg != self.fg_at_show && !fg.is_invalid() {
@@ -937,6 +969,19 @@ impl Flyout {
                 }
                 done
             }
+            WM_ADAPTER_DONE => {
+                if let Some(switched) = crate::netdev::take_switched() {
+                    self.app.end_switch(switched);
+                    // Now, not only when Windows' notifications settle: a disabled adapter shows it at once.
+                    self.app.refresh_net();
+                    if self.app.switching.is_some() {
+                        unsafe { SetTimer(Some(self.hwnd), T_SETTLE, 10_000, None) };
+                    }
+                    self.refresh();
+                    self.tray(false);
+                }
+                done
+            }
             WM_NETCHANGE => {
                 // Windows sends bursts of changes; wait until it settles.
                 unsafe { SetTimer(Some(self.hwnd), T_NET, 400, None) };
@@ -969,7 +1014,7 @@ impl Flyout {
                     // Log-off or shutdown: take everything out of Windows now, there's no later.
                     self.app.shutdown();
                     self.tray_remove();
-                    for t in [T_NET, T_ACTIVITY, T_RESYNC, T_VERSIONS, T_FOCUS, T_CARET, T_TRAY, T_UPDATE, T_INSTALLING] {
+                    for t in [T_NET, T_ACTIVITY, T_RESYNC, T_VERSIONS, T_FOCUS, T_CARET, T_TRAY, T_UPDATE, T_INSTALLING, T_SETTLE] {
                         unsafe {
                             let _ = KillTimer(Some(self.hwnd), t);
                         }

@@ -1,11 +1,12 @@
-// The machine's Wi-Fi and Ethernet adapters, read with IP Helper (no admin needed, nothing changed), and change
-// notifications from Windows itself (NotifyIpInterfaceChange and friends), so nothing polls.
+// The machine's Wi-Fi and Ethernet adapters, read with IP Helper (no admin needed, nothing changed), plus the disabled
+// ones, which IP Helper can't see (netdev.rs), and change notifications from Windows itself (NotifyIpInterfaceChange
+// and friends), so nothing polls.
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows::core::GUID;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::*;
-use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NdisPhysicalMedium802_3, NET_LUID_LH};
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
@@ -27,6 +28,8 @@ pub enum Status {
     /// Up, but no gateway or only a self-assigned address: no internet through it.
     Limited,
     Disconnected,
+    /// The adapter is turned off (Disable in Settings › Network adapters, or its tile here).
+    Disabled,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,11 +60,42 @@ pub struct Iface {
     pub profile: Option<String>,
     /// Windows' best interface towards the internet (IPv4), i.e. what "the default route" means right now.
     pub default_route: bool,
+    /// A wired (802.3) adapter, not Bluetooth or a phone's USB tethering.
+    pub wired: bool,
 }
 
 impl Iface {
     pub fn up(&self) -> bool {
         self.status == Status::Connected
+    }
+
+    pub fn disabled(&self) -> bool {
+        self.status == Status::Disabled
+    }
+
+    /// A disabled adapter, as netdev.rs finds it: no addresses, and no interface index until it's enabled.
+    pub fn from_disabled(d: crate::netdev::Disabled) -> Iface {
+        Iface {
+            index: 0,
+            index6: 0,
+            luid: d.luid,
+            guid: d.guid,
+            alias: d.alias,
+            desc: d.desc,
+            kind: d.kind,
+            status: Status::Disabled,
+            ipv4: Vec::new(),
+            nets: Vec::new(),
+            ipv6: Vec::new(),
+            gw4: None,
+            gw6: None,
+            metric4: 0,
+            speed: 0,
+            ssid: None,
+            profile: None,
+            default_route: false,
+            wired: d.wired,
+        }
     }
 }
 
@@ -89,10 +123,15 @@ pub fn pick_wifi<'a>(ifaces: &'a [Iface], preferred: Option<&str>) -> Option<&'a
     wifi().find(|i| i.up()).or_else(|| wifi().next())
 }
 
-/// The adapter shown as "Ethernet": the default-route one if it's Ethernet, else the first connected Ethernet.
+/// The adapter shown as "Ethernet": the default-route one if it's Ethernet, else the first connected Ethernet, else
+/// the first wired one (disconnected or disabled: not a Bluetooth network that happens to be listed first).
 pub fn pick_ethernet(ifaces: &[Iface]) -> Option<&Iface> {
     let eth = || ifaces.iter().filter(|i| i.kind == Kind::Ethernet);
-    eth().find(|i| i.default_route).or_else(|| eth().find(|i| i.up())).or_else(|| eth().next())
+    eth()
+        .find(|i| i.default_route)
+        .or_else(|| eth().find(|i| i.up()))
+        .or_else(|| eth().find(|i| i.wired))
+        .or_else(|| eth().next())
 }
 
 unsafe fn sockaddr(sa: &SOCKET_ADDRESS) -> Option<std::net::IpAddr> {
@@ -123,10 +162,14 @@ unsafe fn pwstr(p: windows::core::PWSTR) -> String {
     if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() }
 }
 
-fn is_hardware(luid: NET_LUID_LH) -> bool {
+/// (physical, wired): a hardware adapter, and an 802.3 one.
+fn hardware(luid: NET_LUID_LH) -> Option<(bool, bool)> {
     let mut row = MIB_IF_ROW2 { InterfaceLuid: luid, ..Default::default() };
+    if unsafe { GetIfEntry2(&mut row) } != NO_ERROR {
+        return None;
+    }
     // Bit 0 of InterfaceAndOperStatusFlags is HardwareInterface: skips Hyper-V, VPN and Wi-Fi Direct adapters.
-    unsafe { GetIfEntry2(&mut row) == NO_ERROR && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0 }
+    Some((row.InterfaceAndOperStatusFlags._bitfield & 1 != 0, row.PhysicalMediumType == NdisPhysicalMedium802_3))
 }
 
 /// Windows' best interface towards the internet for IPv4 (no packet is sent).
@@ -184,7 +227,7 @@ pub fn wifi_ssids() -> HashMap<String, (String, String)> {
     out
 }
 
-/// Every physical Wi-Fi and Ethernet adapter, connected or not.
+/// Every physical Wi-Fi and Ethernet adapter, connected or not, and disabled ones last.
 pub fn snapshot() -> Vec<Iface> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 16 * 1024;
@@ -213,9 +256,7 @@ pub fn snapshot() -> Vec<Iface> {
                 IF_TYPE_ETHERNET => Kind::Ethernet,
                 _ => continue,
             };
-            if !is_hardware(a.Luid) {
-                continue;
-            }
+            let Some((true, wired)) = hardware(a.Luid) else { continue };
             let (mut ipv4, mut ipv6, mut nets) = (Vec::new(), Vec::new(), Vec::new());
             let mut u = a.FirstUnicastAddress;
             while !u.is_null() {
@@ -264,7 +305,13 @@ pub fn snapshot() -> Vec<Iface> {
                 ssid,
                 profile,
                 default_route: best == Some(index) && index != 0,
+                wired,
             });
+        }
+    }
+    for d in crate::netdev::disabled() {
+        if !out.iter().any(|i| i.guid.eq_ignore_ascii_case(&d.guid)) {
+            out.push(Iface::from_disabled(d));
         }
     }
     out
@@ -402,6 +449,7 @@ mod tests {
             ssid: None,
             profile: None,
             default_route,
+            wired: kind == Kind::Ethernet,
         }
     }
 
@@ -429,6 +477,37 @@ mod tests {
         assert_eq!(pick_wifi(&list, Some("{gone}")).unwrap().guid, "{B}");
         assert_eq!(pick_ethernet(&list).unwrap().guid, "{E}");
         assert!(pick_wifi(&list[2..], None).is_none());
+    }
+
+    #[test]
+    fn the_ethernet_tile_shows_the_wired_adapter_when_none_is_connected() {
+        // A Bluetooth network (Ethernet to Windows) listed before the wired adapter, which is disabled.
+        let mut bt = iface(Kind::Ethernet, "{BT}", Status::Disconnected, false);
+        bt.wired = false;
+        let mut list = vec![bt, iface(Kind::Wifi, "{W}", Status::Connected, true), iface(Kind::Ethernet, "{E}", Status::Disabled, false)];
+        assert_eq!(pick_ethernet(&list).unwrap().guid, "{E}");
+        assert!(list[2].disabled() && !list[2].up());
+        // Connected wins, whatever the medium.
+        list[0].status = Status::Connected;
+        assert_eq!(pick_ethernet(&list).unwrap().guid, "{BT}");
+        // A disabled Wi-Fi is still the Wi-Fi (its tile turns it back on), unless another one is up.
+        let wifi = vec![iface(Kind::Wifi, "{W}", Status::Disabled, false)];
+        assert_eq!(pick_wifi(&wifi, None).unwrap().guid, "{W}");
+    }
+
+    #[test]
+    fn a_disabled_adapter_keeps_its_identity() {
+        let d = crate::netdev::Disabled {
+            guid: "{E}".into(),
+            kind: Kind::Ethernet,
+            luid: crate::netdev::luid(IF_TYPE_ETHERNET, 0x8001),
+            alias: "Ethernet".into(),
+            desc: "Realtek(R) PCI(e) Ethernet Controller".into(),
+            wired: true,
+        };
+        let i = Iface::from_disabled(d);
+        assert!(i.disabled() && !i.up() && !i.default_route && i.ipv4.is_empty());
+        assert_eq!((i.luid, i.alias.as_str()), (1_689_399_632_855_040, "Ethernet"));
     }
 
     #[test]

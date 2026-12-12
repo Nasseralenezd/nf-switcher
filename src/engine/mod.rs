@@ -325,6 +325,7 @@ pub mod tests {
             ssid: None,
             profile: None,
             default_route,
+            wired: kind == Kind::Ethernet,
         }
     }
 
@@ -402,6 +403,19 @@ pub mod tests {
         // No Wi-Fi adapter at all: only the guard.
         let p = plan(&cfg(true), &eth_wifi(true, false)[..1], &none);
         assert!(p.guard && p.target.is_none());
+    }
+
+    #[test]
+    fn a_disabled_wifi_is_handled_like_a_down_one() {
+        let mut ifs = eth_wifi(false, false);
+        let down = plan(&cfg(true), &ifs, &none);
+        // As net::snapshot() lists it once disabled: no index or addresses, the same LUID.
+        let w = &mut ifs[1];
+        (w.status, w.index, w.index6, w.gw4) = (Status::Disabled, 0, 0, None);
+        (w.ipv4, w.nets) = (vec![], vec![]);
+        let off = plan(&cfg(true), &ifs, &none);
+        assert_eq!(wfp::desired(&down), wfp::desired(&off));
+        assert!(plan(&cfg(false), &ifs, &none).is_empty());
     }
 
     #[test]

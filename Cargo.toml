@@ -1,6 +1,6 @@
 [package]
 name = "nf-switcher"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "NF Switcher: pick, per app, whether it uses Wi-Fi or Windows' default route"
 publish = false
@@ -14,6 +14,7 @@ windows-numerics = "0.3"
 [dependencies.windows]
 version = "0.62"
 features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",

@@ -3,8 +3,8 @@
 use super::view::*;
 
 fn tiles(m: &mut Model) {
-    m.eth = Tile { title: "Ethernet · default".into(), sub: "192.168.1.20".into(), on: false, off: false };
-    m.wifi = Tile { title: "Wi-Fi · Home-5G".into(), sub: "192.168.0.34".into(), on: true, off: false };
+    m.eth = Tile { title: "Ethernet · default".into(), sub: "192.168.1.20".into(), power: Some(true), ..Default::default() };
+    m.wifi = Tile { title: "Wi-Fi · Home-5G".into(), sub: "192.168.0.34".into(), on: true, power: Some(true), ..Default::default() };
 }
 
 pub fn main_page() -> Model {
@@ -81,7 +81,7 @@ pub fn remove_hover() -> Model {
 pub fn wifi_down() -> Model {
     let mut m = main_page();
     m.status = "Wi-Fi down".into();
-    m.wifi = Tile { title: "Wi-Fi".into(), sub: "Not connected".into(), on: false, off: true };
+    m.wifi = Tile { title: "Wi-Fi".into(), sub: "Not connected".into(), off: true, power: Some(true), ..Default::default() };
     m.banner = Some(Banner {
         tone: Tone::Warn,
         text: "Wi-Fi isn't connected. Pinned apps use the default route until it's back.".into(),
@@ -92,6 +92,42 @@ pub fn wifi_down() -> Model {
         a.warn = true;
     }
     m.hover = None;
+    m
+}
+
+/// Ethernet turned off (in Settings, or with its tile), so Wi-Fi is the default route; the pointer on its tile.
+pub fn adapter_off() -> Model {
+    let mut m = main_page();
+    m.update = None;
+    m.eth = Tile { title: "Ethernet".into(), sub: "Disabled".into(), off: true, power: Some(false), ..Default::default() };
+    m.wifi.title = "Wi-Fi · Home-5G".into();
+    m.banner = Some(Banner {
+        tone: Tone::Info,
+        text: "Wi-Fi is Windows' default route right now, so every app already uses it.".into(),
+        button: None,
+    });
+    m.hover = Some(Hit::EthTile);
+    m
+}
+
+/// Ethernet a second after its tile was clicked.
+pub fn adapter_switching() -> Model {
+    let mut m = adapter_off();
+    m.eth = Tile { title: "Ethernet".into(), sub: "Enabling…".into(), off: true, power: Some(true), busy: true, ..Default::default() };
+    m.hover = None;
+    m
+}
+
+/// Wi-Fi turned off with apps pinned: they use the default route, and the banner turns it back on.
+pub fn wifi_disabled() -> Model {
+    let mut m = wifi_down();
+    m.wifi = Tile { title: "Wi-Fi".into(), sub: "Disabled".into(), off: true, power: Some(false), ..Default::default() };
+    m.banner = Some(Banner {
+        tone: Tone::Warn,
+        text: "Wi-Fi is disabled. Pinned apps use the default route until it's back.".into(),
+        button: Some("Enable Wi-Fi".into()),
+    });
+    m.hover = Some(Hit::WifiTile);
     m
 }
 
@@ -222,6 +258,9 @@ pub fn all() -> Vec<(&'static str, Model)> {
         ("hero", hero()),
         ("main-remove", remove_hover()),
         ("wifi-down", wifi_down()),
+        ("adapter-off", adapter_off()),
+        ("adapter-switching", adapter_switching()),
+        ("wifi-disabled", wifi_disabled()),
         ("needs-admin", needs_admin()),
         ("too-old", too_old()),
         ("insecure", insecure()),

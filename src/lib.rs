@@ -6,6 +6,7 @@ pub mod elevate;
 pub mod engine;
 pub mod installer;
 pub mod net;
+pub mod netdev;
 pub mod procs;
 pub mod secure;
 pub mod selftest;
